@@ -1,6 +1,6 @@
 # HDMI Screen Output Design Analysis (Tang Nano 20K)
 
-This document analyzes architectural options for generating **640×480 (16- or 256-color)** video over the **Sipeed Tang Nano 20K** HDMI port, along with how user tasks in the 16-bank 6502 hypervisor should render graphics without sacrificing hardware isolation or performance.
+This document analyzes architectural options for generating **640×480 (1-bit, 16-color, or 256-color)** video over the **Sipeed Tang Nano 20K** HDMI port, along with how user tasks in the 16-bank 6502 hypervisor should render graphics without sacrificing hardware isolation or performance.
 
 ---
 
@@ -8,10 +8,11 @@ This document analyzes architectural options for generating **640×480 (16- or 2
 
 ### Framebuffer Memory Footprint vs. On-Chip BSRAM
 * **640×480 total pixels:** `307,200` pixels
+  * **Monochrome (1 bpp):** `38,400 bytes` (~37.5 KB)
   * **16 colors (4 bpp):** `153,600 bytes` (~150 KB)
   * **256 colors (8 bpp):** `307,200 bytes` (~300 KB)
-* **Internal BSRAM:** ~103.5 KB total (`46 × 18 Kbit` blocks), part of which is already needed for the hypervisor's Kernel ROM (`$E000–$FFFF`) and per-TID Zero Page/Stack RAM (`16 × 512 B = 8 KB`).
-* **Implication:** A raw 640×480 bitmap **cannot fit in internal BSRAM**; it must either live in the **64 Mbit (8 MB) embedded SDRAM** or use a tile/pixel-doubled representation.
+* **Internal BSRAM:** ~92 KB of standard 8-bit data (`46 × 18 Kbit` blocks at 2 KB per block, or ~103.5 KB counting 9-bit parity), part of which is already needed for the hypervisor's Kernel ROM (`$E000–$FFFF`) and per-TID Zero Page/Stack RAM (`16 × 512 B = 8 KB`).
+* **Implication:** A 4 bpp or 8 bpp 640×480 bitmap **cannot fit in internal BSRAM**; it must either live in the **64 Mbit (8 MB) embedded SDRAM** or use a tile/pixel-doubled representation. By contrast, a **1-bit 640×480 framebuffer (38.4 KB)** *does* fit in internal BSRAM (see Section 4).
 
 ### HDMI / TMDS Clocking
 * Standard 640×480 @ 60 Hz uses a **~25.175–25.2 MHz pixel clock** and a **~125.875–126 MHz (5×) serial TMDS clock**.
@@ -76,6 +77,26 @@ With performance and multi-task isolation (`TID 1..15`) both required, neither c
 
 ---
 
+## 4. How Much Simpler Is a 1-Bit 640×480 Display?
+
+Switching to **1-bit (2-color) 640×480** shrinks the framebuffer to **`38,400 bytes` (~37.5 KB)**, which changes the hardware/software trade-offs significantly.
+
+### Where It Gets Dramatically Simpler (FPGA Hardware & Memory)
+* **Fits entirely inside internal BSRAM:** One 38.4 KB framebuffer consumes **19 of the 46 BSRAM blocks** (leaving 19 blocks / ~38 KB free after reserving 8 KB for Kernel ROM and 8 KB for per-TID ZP/Stack).
+* **Eliminates SDRAM video contention:** Storing the framebuffer in dual-port BSRAM allows the HDMI pixel generator to read Port B continuously at 25.2 MHz while the 6502 reads/writes Port A independently—**no SDRAM video DMA, no scanline prefetch FIFO, no arbiter priority logic, and zero `RDY` CPU stalls** from video scanout.
+* **No palette LUT:** Each 1-bit pixel simply selects between two 24-bit RGB constants (foreground/background), which can be exposed as two simple MMIO color registers.
+* **Fits inside the 6502's 64 KB address space:** 37.5 KB can fit directly inside `$0200–$DFFF` (leaving ~18.5 KB) or behind a small page window, and full-screen software clears/scrolls are **8× faster** than 8 bpp (`38.4 KB` vs. `307.2 KB`).
+
+### Where It Does Not Get Simpler (HDMI & 6502 Software)
+* **HDMI PHY & timing are identical:** Displays still require full 24-bit RGB TMDS frames at ~25.2 MHz pixel clock and ~126 MHz 5× serializer clock (`rPLL` + `OSER10` + HSync/VSync). Dropping from 8 bpp to 1 bpp saves zero TMDS serialization logic.
+* **Single-pixel plotting is trickier on a 6502:** With 8 pixels packed per byte, plotting an arbitrary `(x, y)` pixel requires a bit-masked **read-modify-write** (`LDA` + `ORA`/`AND` + `STA` with an `x & 7` mask table), whereas 8 bpp is a single `STA`. *(However, 8×8 text glyphs and horizontal fills are faster at 1 bpp because 1 byte write updates 8 pixels at once.)*
+* **Multi-task isolation still needs kernel/MMU control:**
+  * Sharing a single 1-bit framebuffer directly across user tasks makes preemption races worse: a task preempted between `LDA` and `STA` corrupts neighboring bits in the same byte (8 horizontal pixels).
+  * Two 38.4 KB buffers + Kernel ROM + ZP/Stack would consume all `46/46` BSRAM blocks, so per-task offscreen buffers or double-buffering still belong in SDRAM or behind the **batched command list + `SYS_GFX_SUBMIT`** pattern (drawing into clipped task regions of the single BSRAM framebuffer).
+
+---
+
 ## Summary Recommendation
+* For **fastest Verilog bring-up**, start with **1-bit 640×480 in dual-port BSRAM** to bypass SDRAM video DMA/arbiter complexity while keeping the exact same HDMI TMDS backend.
 * For **true 640×480 @ 256 colors with maximum throughput**, use an **SDRAM-backed framebuffer + BSRAM scanline buffer + FPGA 2D blitter**, fed by **per-task command lists submitted via a coarse `SYS_GFX_SUBMIT` syscall**.
 * For **classic direct-write 6502 ergonomics** (especially in tile/text modes or small per-task windows), pair a **BSRAM tile/sprite engine (or per-TID offscreen surface)** with an **MMU-isolated per-task aperture + `SYS_FLIP`**.
