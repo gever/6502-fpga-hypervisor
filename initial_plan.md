@@ -1,7 +1,7 @@
 # Project Specification: Multi-Process 6502 Hypervisor (Tang Nano 20K + WASM Prototype)
 
 ## 1. Architecture Overview
-A preemptive, hardware-isolated multi-process 6502 system targeting the **Sipeed Tang Nano 20K** (`GW2AR-LV18QN88C8/I7`), validated first via a cycle-accurate **JavaScript/WebAssembly simulator** before Verilog synthesis.
+A preemptive, hardware-isolated multi-process **Rockwell/WDC W65C02S** system targeting the **Sipeed Tang Nano 20K** (`GW2AR-LV18QN88C8/I7`), validated first via a cycle-accurate **JavaScript/WebAssembly simulator** before Verilog synthesis.
 
 * **Hardware Register Windowing:** 16 independent 6502 register sets (`A`, `X`, `Y`, `S`, `P`, `PC`) indexed by an active Task ID (`TID`, `0–15`). Bank `0` is permanently reserved for the Hypervisor/Kernel; Banks `1–15` belong to user processes.
 * **Zero-Cycle Context Switching:** Preemption and syscalls freeze the active `PC` at an instruction boundary (`SYNC == 1`) and flip `ACTIVE_TID` to `0`, eliminating stack-push register saves (`PHA`/`TXA`/`TSX`).
@@ -10,7 +10,7 @@ A preemptive, hardware-isolated multi-process 6502 system targeting the **Sipeed
   * `$0200–$DFFF` (User Code/Data): Mapped to an isolated 56KB bank in external 64Mbit SDRAM via `USER_BANK`.
   * `$DF00–$DF1F` (MMU & Shadow Registers): Accessible only when `PRIV == 1`. User-mode access triggers a protection fault trap to `TID 0`.
   * `$E000–$FFFF` (Hypervisor ROM/RAM): Read/Write in `PRIV == 1`; execution- or read-protected in `PRIV == 0`.
-* **Syscall & Trap Mechanism:** Unused 6502 opcodes (e.g., `$02` = `SYS_YIELD`, `$12` = `SYS_IO_REQ`, `$22` = `SYS_EXIT`) and memory violations trap directly into `TID 0` (`PRIV = 1`), leaving the user's `A`, `X`, `Y` registers intact in their hardware bank as syscall arguments.
+* **Syscall & Trap Mechanism:** In user mode (`PRIV == 0`), reserved W65C02S NOP opcodes in the `$x3` column (`$03` = `SYS_YIELD`, `$13` = `SYS_IO_REQ`, `$23` = `SYS_EXIT`; syscall number = `opcode >> 4`; the 65C02 has no illegal opcodes, so defined NOPs are repurposed) and memory violations trap directly into `TID 0` (`PRIV = 1`), leaving the user's `A`, `X`, `Y` registers intact in their hardware bank as syscall arguments. `WAI` (`$CB`) and `STP` (`$DB`) are privileged: executing them in user mode raises a protection fault instead of stopping the CPU.
 
 ---
 
@@ -24,8 +24,8 @@ A preemptive, hardware-isolated multi-process 6502 system targeting the **Sipeed
 | **`$DF02`** | `USER_BANK` | R/W | `[7:0]` Selects physical 56KB SDRAM bank mapped to `$0200–$DFFF`. |
 | **`$DF03`** | `TIMER_LOAD` | W | Sets preemptive countdown reload value (in multiples of 256 clock cycles). |
 | **`$DF04`** | `CALLER_TID` | R | `[3:0]` Captures the `TID` that triggered the last timer preemption, syscall, or fault. |
-| **`$DF05`** | `TRAP_CAUSE` | R | `0x00`=Timer Preempt, `0x01`=Unused Opcode Syscall, `0x02`=Memory Protection Fault. |
-| **`$DF06`** | `TRAP_DATA` | R | Captures the unused opcode byte (for syscalls) or fault address low byte. |
+| **`$DF05`** | `TRAP_CAUSE` | R | `0x00`=Timer Preempt, `0x01`=Syscall Opcode (`$x3`), `0x02`=Memory Protection Fault. |
+| **`$DF06`** | `TRAP_DATA` | R | Captures the trapped syscall opcode byte (`$03`/`$13`/`$23`, for syscalls) or fault address low byte. |
 | **`$DF07`** | `FAULT_ADDR_H` | R | Captures fault address high byte (for memory protection faults). |
 | **`$DF10`** | `SHADOW_TID` | R/W | `[3:0]` Selects which task's register bank (`0–15`) is exposed at `$DF11–$DF17`. |
 | **`$DF11`** | `SHADOW_A` | R/W | Direct access to `reg_A[SHADOW_TID]` |
@@ -43,19 +43,19 @@ A preemptive, hardware-isolated multi-process 6502 system targeting the **Sipeed
 ### Phase 1: JS/WASM Virtual FPGA Prototype (Browser / Node)
 **Goal:** Validate the MMU, register windowing, syscall traps, and 6502 hypervisor kernel before touching Verilog.
 * **Deliverables:**
-  1. Single-file HTML/JS testbench wrapping a step-accurate 6502 core (e.g., `fake6502` compiled to WASM or a JS core with per-instruction hooks).
-  2. `RegBankArray[16]` state manager swapping `A, X, Y, S, P, PC` on timer expiration, unused opcode fetch, or `STA $DF01`.
+  1. Single-file HTML/JS testbench wrapping a step-accurate 65C02 core (CMOS opcodes, Rockwell `RMB/SMB/BBR/BBS`) (e.g., `fake6502` compiled to WASM or a JS core with per-instruction hooks).
+  2. `RegBankArray[16]` state manager swapping `A, X, Y, S, P, PC` on timer expiration, trap-opcode (`$x3`) fetch, or `STA $DF01`.
   3. Bus interceptor implementing `$0000–$01FF` per-TID banking, `$0200–$DFFF` SDRAM banking, `$DF00–$DF17` shadow access, and `PRIV` enforcement.
   4. Visual debugger UI showing live register states for `TID 0..3`, active memory banks, and cycle countdowns.
 * **Exit Criteria:** Two isolated user tasks run concurrently (e.g., independent Zero Page counters + simulated UART/I2C syscall output), preempted smoothly by the kernel without corrupting each other's Zero Page or Stack.
 
-### Phase 2: 6502 Kernel & Toolchain Setup (ca65 / cc65)
+### Phase 2: 65C02 Kernel & Toolchain Setup (ca65 / cc65; see [doc/dev_tools.md](doc/dev_tools.md))
 **Goal:** Build a clean, deterministic hypervisor binary (`$E000–$FFFF`) and sample user binaries (`$0200`).
 * **Deliverables:**
   1. `ca65` linker configs for Kernel ROM (`$E000–$FFFF`) and relocatable/fixed-origin User Tasks (`$0200–$DFFF`).
   2. Kernel Boot & Task Loader: Initializes `SHADOW_TID` (`1..N`) with `PC=$0200`, `S=$FF`, `P=$20`, and loads task binaries into isolated SDRAM banks.
   3. Round-Robin Scheduler & Syscall Dispatcher in `TID 0`: Reads `TRAP_CAUSE` (`$DF05`) and `CALLER_TID` (`$DF04`), services syscalls via `SHADOW_A/X/Y`, arbitrates shared virtual I/O (display/I2C queue), and resumes next task via `STA $DF01`.
-* **Exit Criteria:** Kernel handles timer preemption, voluntary `SYS_YIELD` (`$02`), serialized console/I2C syscalls (`$12`), and terminates a rogue task attempting to write `$E000` without crashing sibling tasks.
+* **Exit Criteria:** Kernel handles timer preemption, voluntary `SYS_YIELD` (`$03`), serialized console/I2C syscalls (`$13`), and terminates a rogue task attempting to write `$E000` without crashing sibling tasks.
 
 ### Phase 3: Tang Nano 20K Toolchain & Single-Core Bring-Up
 **Goal:** Verify Gowin EDA workflow and run a stock 6502 core on the `GW2AR-LV18QN88C8/I7`.

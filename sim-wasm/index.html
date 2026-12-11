@@ -39,7 +39,7 @@
   h1 { font-size: 1.1rem; font-weight: 600; color: var(--accent); }
   .subtitle { font-size: 0.8rem; color: var(--muted); }
   .controls { display: flex; gap: 8px; align-items: center; }
-  button {
+  button, select {
     background: #334155;
     color: var(--text);
     border: 1px solid #475569;
@@ -50,7 +50,7 @@
     cursor: pointer;
     transition: background 0.15s;
   }
-  button:hover { background: #475569; }
+  button:hover, select:hover { background: #475569; }
   button.primary { background: #0284c7; border-color: #38bdf8; color: white; }
   button.primary:hover { background: #0369a1; }
   button.danger { background: #991b1b; border-color: #ef4444; }
@@ -182,11 +182,14 @@
 <header>
   <div>
     <h1>6502 FPGA Hypervisor & Register-Windowed MMU Simulator</h1>
-    <div class="subtitle">Phase 1 Virtual Hardware Prototype • 16 Hardware Register Banks • $DF00–$DF17 MMU</div>
+    <div class="subtitle">W65C02S Virtual Hardware Prototype • 16 Hardware Register Banks • $DF00–$DF17 MMU</div>
   </div>
   <div class="controls">
     <span id="modeBadge" class="badge priv">PRIV=1 (HYPERVISOR)</span>
     <span id="cycleBadge" class="badge" style="background:#0f172a;border:1px solid #334155;">CYCLES: 0</span>
+    <select id="presetSelect" title="Firmware Preset (cc65/ca65 built)">
+      <option value="classic">Loading presets...</option>
+    </select>
     <button id="btnStep">Step Inst</button>
     <button id="btnRun" class="primary">Run</button>
     <button id="btnReset" class="danger">Reset</button>
@@ -202,7 +205,7 @@
 
   <!-- CENTER: CONSOLE & TRAP LOG -->
   <div class="card">
-    <h2>Hypervisor Arbitrated Console (Syscall $12 Output)</h2>
+    <h2>Hypervisor Arbitrated Console (Syscall $13 Output)</h2>
     <div class="console-out" id="consoleOut"></div>
 
     <h2>Hardware Trap & Context-Switch Event Log</h2>
@@ -219,6 +222,7 @@
   </div>
 </div>
 
+<script src="w65c02.js"></script>
 <script>
 // ============================================================================
 // 1. FPGA HARDWARE STATE & MMU ($DF00-$DF17)
@@ -244,8 +248,8 @@ const fpga = {
   timerCount: 35,
 
   callerTid: 0,            // $DF04: TID that triggered trap
-  trapCause: 0,            // $DF05: 0=Timer, 1=Syscall Opcode, 2=Mem Fault
-  trapData: 0,             // $DF06: Syscall opcode or fault addr low
+  trapCause: 0,            // $DF05: 0=Timer, 1=Syscall Opcode ($x3), 2=Mem Fault
+  trapData: 0,             // $DF06: Syscall opcode ($03/$13/$23) or fault addr low
   faultAddrH: 0,           // $DF07: Fault addr high
   shadowTid: 0,            // $DF10: Target TID for $DF11-$DF17 shadow window
 
@@ -402,16 +406,38 @@ function busWrite(addr, val) {
 }
 
 // ============================================================================
-// 3. REGISTER-WINDOWED 6502 EXECUTION CORE
+// 3. REGISTER-WINDOWED W65C02S EXECUTION CORE
 // ============================================================================
-const FLAG_C = 0x01, FLAG_Z = 0x02, FLAG_I = 0x04, FLAG_D = 0x08,
-      FLAG_B = 0x10, FLAG_U = 0x20, FLAG_V = 0x40, FLAG_N = 0x80;
+// Target CPU: Rockwell/WDC W65C02S (all 256 opcodes defined, incl. RMB/SMB/BBR/BBS,
+// WAI/STP). The instruction core lives in w65c02.js (tested against Klaus Dormann's
+// 6502 + 65C02 functional tests, see test/cpu.test.js).
+//
+// Hypervisor extensions layered on top via the opcode hook:
+//   * $x3 column (1-byte NOPs on a real W65C02S) = syscall traps in USER mode
+//       $03 = SYS_YIELD, $13 = SYS_PUTC / SYS_IO_REQ, $23 = SYS_EXIT; others reserved
+//     In hypervisor mode (PRIV=1) they execute as ordinary NOPs.
+//   * WAI ($CB) and STP ($DB) are privileged: in USER mode they raise a
+//     MEM_PROT_FAULT (fault address = address of the opcode) instead of halting the CPU.
+const cpuBus = {
+  read: (addr) => busRead(addr),
+  write: (addr, val) => busWrite(addr, val)
+};
 
-function setNZ(reg, val) {
-  reg.P &= ~(FLAG_N | FLAG_Z);
-  if ((val & 0xFF) === 0) reg.P |= FLAG_Z;
-  if (val & 0x80) reg.P |= FLAG_N;
-}
+const cpuHooks = {
+  trapCycles: 1,
+  trapOpcode(opcode, r, opAddr) {
+    if (fpga.privMode) return false;
+    if ((opcode & 0x0F) === 0x03) {
+      triggerTrap(1, opcode, 0); // SYSCALL_OPCODE
+      return true;
+    }
+    if (opcode === 0xCB || opcode === 0xDB) {
+      triggerTrap(2, opAddr & 0xFF, opAddr >> 8); // privileged WAI/STP
+      return true;
+    }
+    return false;
+  }
+};
 
 function stepCPU() {
   if (fpga.halted) return;
@@ -426,115 +452,12 @@ function stepCPU() {
   }
 
   const r = fpga.banks[fpga.activeTid];
-  const fetchByte = () => {
-    const b = busRead(r.PC);
-    r.PC = (r.PC + 1) & 0xFFFF;
-    return b;
-  };
-  const fetchWord = () => {
-    const lo = fetchByte();
-    const hi = fetchByte();
-    return lo | (hi << 8);
-  };
-  const push = (v) => {
-    busWrite(0x0100 + r.S, v);
-    r.S = (r.S - 1) & 0xFF;
-  };
-  const pop = () => {
-    r.S = (r.S + 1) & 0xFF;
-    return busRead(0x0100 + r.S);
-  };
+  fpga.totalCycles += W65C02S.step(r, cpuBus, cpuHooks);
 
-  const opcode = fetchByte();
-  let cycles = 2;
-
-  switch (opcode) {
-    // --- UNUSED OPCODES: HYPERVISOR SYSCALL TRAPS ---
-    case 0x02: // SYS_YIELD
-    case 0x12: // SYS_PUTCHAR (A = char)
-    case 0x22: // SYS_EXIT
-      triggerTrap(1, opcode, 0);
-      cycles = 1;
-      break;
-
-    // --- LOAD / STORE ---
-    case 0xA9: r.A = fetchByte(); setNZ(r, r.A); break; // LDA #imm
-    case 0xA5: r.A = busRead(fetchByte()); setNZ(r, r.A); cycles = 3; break; // LDA zp
-    case 0xAD: r.A = busRead(fetchWord()); setNZ(r, r.A); cycles = 4; break; // LDA abs
-    case 0xBD: { const a = (fetchWord() + r.X) & 0xFFFF; r.A = busRead(a); setNZ(r, r.A); cycles = 4; break; } // LDA abs,X
-
-    case 0xA2: r.X = fetchByte(); setNZ(r, r.X); break; // LDX #imm
-    case 0xA6: r.X = busRead(fetchByte()); setNZ(r, r.X); cycles = 3; break; // LDX zp
-    case 0xAE: r.X = busRead(fetchWord()); setNZ(r, r.X); cycles = 4; break; // LDX abs
-
-    case 0xA0: r.Y = fetchByte(); setNZ(r, r.Y); break; // LDY #imm
-    case 0xA4: r.Y = busRead(fetchByte()); setNZ(r, r.Y); cycles = 3; break; // LDY zp
-
-    case 0x85: busWrite(fetchByte(), r.A); cycles = 3; break; // STA zp
-    case 0x8D: busWrite(fetchWord(), r.A); cycles = 4; break; // STA abs
-    case 0x9D: { const a = (fetchWord() + r.X) & 0xFFFF; busWrite(a, r.A); cycles = 5; break; } // STA abs,X
-    case 0x86: busWrite(fetchByte(), r.X); cycles = 3; break; // STX zp
-    case 0x8E: busWrite(fetchWord(), r.X); cycles = 4; break; // STX abs
-    case 0x84: busWrite(fetchByte(), r.Y); cycles = 3; break; // STY zp
-
-    // --- TRANSFERS & STACK ---
-    case 0xAA: r.X = r.A; setNZ(r, r.X); break; // TAX
-    case 0x8A: r.A = r.X; setNZ(r, r.A); break; // TXA
-    case 0xA8: r.Y = r.A; setNZ(r, r.Y); break; // TAY
-    case 0x98: r.A = r.Y; setNZ(r, r.A); break; // TYA
-    case 0x9A: r.S = r.X; break; // TXS
-    case 0xBA: r.X = r.S; setNZ(r, r.X); break; // TSX
-    case 0x48: push(r.A); cycles = 3; break; // PHA
-    case 0x68: r.A = pop(); setNZ(r, r.A); cycles = 4; break; // PLA
-
-    // --- ARITHMETIC / INC / DEC ---
-    case 0xE6: { const z = fetchByte(); const v = (busRead(z) + 1) & 0xFF; busWrite(z, v); setNZ(r, v); cycles = 5; break; } // INC zp
-    case 0xEE: { const a = fetchWord(); const v = (busRead(a) + 1) & 0xFF; busWrite(a, v); setNZ(r, v); cycles = 6; break; } // INC abs
-    case 0xE8: r.X = (r.X + 1) & 0xFF; setNZ(r, r.X); break; // INX
-    case 0xCA: r.X = (r.X - 1) & 0xFF; setNZ(r, r.X); break; // DEX
-    case 0xC8: r.Y = (r.Y + 1) & 0xFF; setNZ(r, r.Y); break; // INY
-    case 0x88: r.Y = (r.Y - 1) & 0xFF; setNZ(r, r.Y); break; // DEY
-
-    case 0x18: r.P &= ~FLAG_C; break; // CLC
-    case 0x38: r.P |= FLAG_C; break;  // SEC
-    case 0x69: // ADC #imm
-    case 0x65: { // ADC zp
-      const isZp = opcode === 0x65;
-      const m = isZp ? busRead(fetchByte()) : fetchByte();
-      const sum = r.A + m + (r.P & FLAG_C);
-      r.P = (r.P & ~(FLAG_C | FLAG_V)) | (sum > 0xFF ? FLAG_C : 0) |
-            ((~(r.A ^ m) & (r.A ^ sum) & 0x80) ? FLAG_V : 0);
-      r.A = sum & 0xFF;
-      setNZ(r, r.A);
-      if (isZp) cycles = 3;
-      break;
-    }
-    case 0x29: r.A &= fetchByte(); setNZ(r, r.A); break; // AND #imm
-    case 0x09: r.A |= fetchByte(); setNZ(r, r.A); break; // ORA #imm
-
-    // --- COMPARE & BRANCH ---
-    case 0xC9: { const m = fetchByte(); const d = r.A - m; r.P = (r.P & ~FLAG_C) | (r.A >= m ? FLAG_C : 0); setNZ(r, d); break; } // CMP #imm
-    case 0xE0: { const m = fetchByte(); const d = r.X - m; r.P = (r.P & ~FLAG_C) | (r.X >= m ? FLAG_C : 0); setNZ(r, d); break; } // CPX #imm
-    case 0xC0: { const m = fetchByte(); const d = r.Y - m; r.P = (r.P & ~FLAG_C) | (r.Y >= m ? FLAG_C : 0); setNZ(r, d); break; } // CPY #imm
-
-    case 0xD0: { const off = fetchByte(); if (!(r.P & FLAG_Z)) r.PC = (r.PC + (off < 128 ? off : off - 256)) & 0xFFFF; cycles = 3; break; } // BNE
-    case 0xF0: { const off = fetchByte(); if (r.P & FLAG_Z) r.PC = (r.PC + (off < 128 ? off : off - 256)) & 0xFFFF; cycles = 3; break; } // BEQ
-    case 0x90: { const off = fetchByte(); if (!(r.P & FLAG_C)) r.PC = (r.PC + (off < 128 ? off : off - 256)) & 0xFFFF; cycles = 3; break; } // BCC
-    case 0xB0: { const off = fetchByte(); if (r.P & FLAG_C) r.PC = (r.PC + (off < 128 ? off : off - 256)) & 0xFFFF; cycles = 3; break; } // BCS
-
-    // --- JUMPS & SUBROUTINES ---
-    case 0x4C: r.PC = fetchWord(); cycles = 3; break; // JMP abs
-    case 0x20: { const target = fetchWord(); const ret = (r.PC - 1) & 0xFFFF; push(ret >> 8); push(ret & 0xFF); r.PC = target; cycles = 6; break; } // JSR
-    case 0x60: { const lo = pop(); const hi = pop(); r.PC = ((hi << 8) | lo) + 1; cycles = 6; break; } // RTS
-    case 0xEA: break; // NOP
-
-    default:
-      logTrap(`Unknown opcode $${hex8(opcode)} at $${hex16(r.PC - 1)} in TID ${fpga.activeTid}`);
-      fpga.halted = true;
-      break;
+  if (r.stopped || r.waiting) { // only reachable in hypervisor mode (user mode traps these)
+    logTrap(`Kernel executed ${r.stopped ? 'STP' : 'WAI'} at $${hex16(r.PC - 1)}: no interrupt source in simulator. Halting.`);
+    fpga.halted = true;
   }
-
-  fpga.totalCycles += cycles;
 
   // Commit NEXT_TID switch at the end of the instruction (simulating SYNC edge)
   if (fpga.nextTidPending !== null) {
@@ -546,276 +469,60 @@ function stepCPU() {
 }
 
 // ============================================================================
-// 4. BUILT-IN MINI-ASSEMBLER FOR KERNEL & USER TASKS
+// 4. SERVER MACHINE-CODE LOADER (cc65 / ca65 / ld65 built binaries)
 // ============================================================================
-function assemble(lines, origin) {
-  const labels = {};
-  const ops = [];
-  let pc = origin;
+const firmware = {
+  manifest: null,
+  presetId: 'classic',
+  kernel: null,        // { name, file, bytes }
+  slots: {}            // tid -> { name, file, bytes }
+};
 
-  // Pass 1: Collect Labels & Calculate Offsets
-  for (let raw of lines) {
-    let line = raw.split(';')[0].trim();
-    if (!line) continue;
-    if (/^[A-Za-z_][A-Za-z0-9_]*:$/.test(line)) {
-      labels[line.slice(0, -1)] = pc;
-      continue;
-    }
-    const parts = line.split(/\s+/);
-    const mnem = parts[0].toUpperCase();
-    const arg = parts[1] || '';
+async function fetchBinary(url) {
+  const res = await fetch(url, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
 
-    let size = 1;
-    if (['LDA','LDX','LDY','STA','STX','STY','INC','ADC','AND','ORA','CMP','CPX','CPY','JMP','JSR'].includes(mnem)) {
-      if (arg.startsWith('#')) size = 2;
-      else if (arg.startsWith('$') && arg.length <= 3 && !arg.includes(',')) size = 2;
-      else size = 3;
-    } else if (['BNE','BEQ','BCC','BCS'].includes(mnem)) {
-      size = 2;
-    }
-    ops.push({ pc, mnem, arg, size });
-    pc += size;
-  }
+async function fetchManifest() {
+  const res = await fetch('bin/manifest.json', { cache: 'no-store' });
+  if (!res.ok) throw new Error(`HTTP ${res.status} fetching bin/manifest.json`);
+  return await res.json();
+}
 
-  // Pass 2: Emit Machine Code
-  const bytes = [];
-  const parseVal = (s) => {
-    s = s.replace(/,X$/i, '').replace(/,Y$/i, '');
-    if (s.startsWith('#$')) return parseInt(s.slice(2), 16);
-    if (s.startsWith('#')) return s.charCodeAt(1);
-    if (s.startsWith('$')) return parseInt(s.slice(1), 16);
-    if (labels[s] !== undefined) return labels[s];
-    return parseInt(s, 10);
-  };
-
-  for (const op of ops) {
-    const { pc: curPc, mnem, arg, size } = op;
-    const val = arg ? parseVal(arg) : 0;
-
-    if (mnem === 'SYS_YIELD') bytes.push(0x02);
-    else if (mnem === 'SYS_PUTC') bytes.push(0x12);
-    else if (mnem === 'SYS_EXIT') bytes.push(0x22);
-    else if (mnem === 'NOP') bytes.push(0xEA);
-    else if (mnem === 'TAX') bytes.push(0xAA);
-    else if (mnem === 'TXA') bytes.push(0x8A);
-    else if (mnem === 'TAY') bytes.push(0xA8);
-    else if (mnem === 'TYA') bytes.push(0x98);
-    else if (mnem === 'TXS') bytes.push(0x9A);
-    else if (mnem === 'PHA') bytes.push(0x48);
-    else if (mnem === 'PLA') bytes.push(0x68);
-    else if (mnem === 'INX') bytes.push(0xE8);
-    else if (mnem === 'DEX') bytes.push(0xCA);
-    else if (mnem === 'INY') bytes.push(0xC8);
-    else if (mnem === 'DEY') bytes.push(0x88);
-    else if (mnem === 'CLC') bytes.push(0x18);
-    else if (mnem === 'RTS') bytes.push(0x60);
-    else if (['BNE','BEQ','BCC','BCS'].includes(mnem)) {
-      const code = { BNE: 0xD0, BEQ: 0xF0, BCC: 0x90, BCS: 0xB0 }[mnem];
-      const rel = (val - (curPc + 2)) & 0xFF;
-      bytes.push(code, rel);
-    } else if (size === 2) {
-      const code = {
-        LDA: arg.startsWith('#') ? 0xA9 : 0xA5,
-        LDX: arg.startsWith('#') ? 0xA2 : 0xA6,
-        LDY: arg.startsWith('#') ? 0xA0 : 0xA4,
-        STA: 0x85, STX: 0x86, STY: 0x84, INC: 0xE6,
-        ADC: arg.startsWith('#') ? 0x69 : 0x65,
-        AND: 0x29, ORA: 0x09, CMP: 0xC9, CPX: 0xE0, CPY: 0xC0
-      }[mnem];
-      bytes.push(code, val & 0xFF);
-    } else if (size === 3) {
-      const code = {
-        LDA: arg.includes(',X') ? 0xBD : 0xAD,
-        LDX: 0xAE,
-        STA: arg.includes(',X') ? 0x9D : 0x8D,
-        STX: 0x8E, INC: 0xEE, JMP: 0x4C, JSR: 0x20
-      }[mnem];
-      bytes.push(code, val & 0xFF, (val >> 8) & 0xFF);
+async function loadPreset(presetId) {
+  if (!firmware.manifest) {
+    firmware.manifest = await fetchManifest();
+    const sel = document.getElementById('presetSelect');
+    if (sel) {
+      sel.innerHTML = firmware.manifest.presets
+        .map(p => `<option value="${p.id}">${p.label}</option>`)
+        .join('');
     }
   }
-  return new Uint8Array(bytes);
+  const m = firmware.manifest;
+  const preset = m.presets.find(p => p.id === presetId) || m.presets[0];
+  firmware.presetId = preset.id;
+  const sel = document.getElementById('presetSelect');
+  if (sel) sel.value = preset.id;
+
+  const kernelBytes = await fetchBinary(`bin/${m.kernel.file}`);
+  const slotEntries = await Promise.all(
+    Object.entries(preset.slots).map(async ([tidStr, taskId]) => {
+      const meta = m.tasks[taskId];
+      const bytes = await fetchBinary(`bin/${meta.file}`);
+      return [Number(tidStr), { name: meta.name, file: meta.file, bytes }];
+    })
+  );
+
+  firmware.kernel = { name: m.kernel.name, file: m.kernel.file, bytes: kernelBytes };
+  firmware.slots = Object.fromEntries(slotEntries);
+  resetSystem();
 }
 
 // ============================================================================
-// 5. KERNEL & USER TASK FIRMWARE DEFINITIONS
+// 5. VIRTUAL UART HOOK ($EFFE) & SYSTEM BOOT / UI RENDERER
 // ============================================================================
-// Kernel Zero Page ($0000-$00FF in TID 0):
-// $00 = CUR_TASK (1..3)
-// $01..$03 = TASK_ALIVE flags (1 = runnable, 0 = dead/exited)
-const KERNEL_ASM = [
-  // --- COLD BOOT INITIALIZATION ---
-  'LDX #$FF',
-  'TXS',
-  'LDA #$22',         // Quantum = 34 instructions
-  'STA $DF03',
-
-  // Mark Tasks 1, 2, 3 as alive in Kernel ZP ($01, $02, $03)
-  'LDA #$01',
-  'STA $01',
-  'STA $02',
-  'STA $03',
-
-  // Initialize Hardware Register Banks 1, 2, 3 ($DF10-$DF17)
-  'LDX #$01',
-  'INIT_LOOP:',
-  'STX $DF10',        // SHADOW_TID = X
-  'LDA #$FF',
-  'STA $DF14',        // SHADOW_S = $FF
-  'LDA #$20',
-  'STA $DF15',        // SHADOW_P = $20
-  'LDA #$00',
-  'STA $DF16',        // SHADOW_PCL = $00
-  'LDA #$02',
-  'STA $DF17',        // SHADOW_PCH = $02 ($0200 entry)
-  'INX',
-  'CPX #$04',
-  'BNE INIT_LOOP',
-
-  // Enable MMU Isolation (PRIV=1, MMU_EN=1)
-  'LDA #$03',
-  'STA $DF00',
-
-  // Start with Task 1
-  'LDA #$01',
-  'STA $00',
-  'JMP DISPATCH_CUR',
-
-  // --- TRAP / SYSCALL / PREEMPTION ENTRY POINT ---
-  // Hardware freezes Kernel PC right here when returning from a user task!
-  'TRAP_ENTRY:',
-  'LDA $DF05',        // Read TRAP_CAUSE
-  'CMP #$00',         // 0 = Timer Preemption -> Round-Robin next task
-  'BEQ SCHED_NEXT',
-  'CMP #$01',         // 1 = Unused Opcode Syscall
-  'BEQ HANDLE_SYSCALL',
-
-  // Otherwise Cause == 2 (Memory Protection Fault): Kill offending task!
-  'LDX $DF04',        // CALLER_TID
-  'LDA #$00',
-  'STA $00,X',        // TASK_ALIVE[CALLER_TID] = 0
-  'LDA #$C0',         // Clear FAULT_FLAG + IRQ_ACK, keep PRIV=1 & MMU_EN=1
-  'ORA #$03',
-  'STA $DF00',
-  'JMP SCHED_NEXT',
-
-  // --- HANDLE SYSCALL ($02=YIELD, $12=PUTCHAR, $22=EXIT) ---
-  'HANDLE_SYSCALL:',
-  'LDA $DF06',        // Read opcode byte
-  'CMP #$02',         // SYS_YIELD
-  'BEQ SCHED_NEXT',
-  'CMP #$22',         // SYS_EXIT
-  'BEQ KILL_CALLER',
-  'CMP #$12',         // SYS_PUTCHAR (char is in caller's SHADOW_A)
-  'BNE RESUME_CALLER',
-
-  'LDA $DF04',        // CALLER_TID
-  'STA $DF10',        // Select caller's register bank
-  'LDA $DF11',        // Read caller's A register
-  'JSR HOST_UART_OUT',// Arbitrated console output!
-  'JMP RESUME_CALLER',
-
-  'KILL_CALLER:',
-  'LDX $DF04',
-  'LDA #$00',
-  'STA $00,X',
-  'JMP SCHED_NEXT',
-
-  // --- ROUND-ROBIN SCHEDULER ---
-  'SCHED_NEXT:',
-  'LDX $00',          // CUR_TASK
-  'SCHED_SCAN:',
-  'INX',
-  'CPX #$04',
-  'BNE CHECK_ALIVE',
-  'LDX #$01',
-  'CHECK_ALIVE:',
-  'LDA $00,X',        // Check TASK_ALIVE[X]
-  'BNE FOUND_TASK',
-  'JMP SCHED_SCAN',
-
-  'FOUND_TASK:',
-  'STX $00',          // Save new CUR_TASK
-
-  'DISPATCH_CUR:',
-  'LDA #$83',         // Ack any pending timer IRQ ($80) + keep MMU_EN ($02) + PRIV ($01)
-  'STA $DF00',
-  'LDA #$22',         // Reload fresh quantum (34 instructions) for newly scheduled task
-  'STA $DF03',
-  'LDX $00',          // CUR_TASK
-  'STX $DF02',        // USER_BANK = CUR_TASK (isolates $0200-$DFFF SDRAM)
-  'STX $DF01',        // Arm NEXT_TID = CUR_TASK (drops PRIV=0 on SYNC!)
-  'JMP TRAP_ENTRY',   // Executed immediately upon next trap into TID 0!
-
-  'RESUME_CALLER:',
-  'LDA $DF04',        // Resume same task after fast syscall
-  'STA $DF02',
-  'STA $DF01',
-  'JMP TRAP_ENTRY',
-
-  // --- VIRTUAL UART OUTPUT (Writes to $EFFE MMIO hook) ---
-  'HOST_UART_OUT:',
-  'STA $EFFE',
-  'RTS'
-];
-
-// Task 1: Increments private Zero Page $00..$03 and prints "T1:[hex] "
-const TASK1_ASM = [
-  'LDA #$00',
-  'STA $00',
-  'LOOP1:',
-  'INC $00',          // Modifies ONLY Task 1's isolated Zero Page $00!
-  'LDA #T', 'SYS_PUTC',
-  'LDA #1', 'SYS_PUTC',
-  'LDA #:', 'SYS_PUTC',
-  'LDA $00',
-  'CLC',
-  'ADC #$30',         // Convert low digit to ASCII
-  'SYS_PUTC',
-  'LDA #$20', 'SYS_PUTC',
-  'SYS_YIELD',        // Voluntary yield after printing
-  'JMP LOOP1'
-];
-
-// Task 2: Computes Fibonacci numbers in its OWN isolated Zero Page $00..$01!
-const TASK2_ASM = [
-  'LDA #$01',
-  'STA $00',          // Same ZP address $00 as Task 1, zero collision!
-  'STA $01',
-  'LOOP2:',
-  'LDA $00',
-  'CLC',
-  'ADC $01',
-  'AND #$07',
-  'STA $02',
-  'LDA $01',
-  'STA $00',
-  'LDA $02',
-  'STA $01',
-  'LDA #T', 'SYS_PUTC',
-  'LDA #2', 'SYS_PUTC',
-  'LDA #=', 'SYS_PUTC',
-  'LDA $02',
-  'CLC',
-  'ADC #$30',
-  'SYS_PUTC',
-  'LDA #$20', 'SYS_PUTC',
-  'JMP LOOP2'         // Never yields—relies purely on hardware timer preemption!
-];
-
-// Task 3: Rogue Process! Prints once, then attempts illegal write to Kernel ROM ($E000)
-const TASK3_ASM = [
-  'LDA #!', 'SYS_PUTC',
-  'LDA #R', 'SYS_PUTC',
-  'LDA #O', 'SYS_PUTC',
-  'LDA #G', 'SYS_PUTC',
-  'LDA #U', 'SYS_PUTC',
-  'LDA #E', 'SYS_PUTC',
-  'LDA #$20', 'SYS_PUTC',
-  'LDA #$66',
-  'STA $E000',        // ILLEGAL WRITE! Hardware MMU traps & terminates TID 3!
-  'JMP $0200'
-];
-
 // Intercept virtual UART output at $EFFE inside Kernel Space
 const origBusWrite = busWrite;
 busWrite = function(addr, val) {
@@ -831,9 +538,6 @@ busWrite = function(addr, val) {
   origBusWrite(addr, val);
 };
 
-// ============================================================================
-// 6. SYSTEM BOOT & UI RENDERER
-// ============================================================================
 function hex8(v) { return (v & 0xFF).toString(16).toUpperCase().padStart(2, '0'); }
 function hex16(v) { return (v & 0xFFFF).toString(16).toUpperCase().padStart(4, '0'); }
 
@@ -844,7 +548,7 @@ function logTrap(msg) {
 }
 
 function resetSystem() {
-  fpga.banks.forEach(b => { b.A = 0; b.X = 0; b.Y = 0; b.S = 0xFF; b.P = 0x20; b.PC = 0x0000; });
+  fpga.banks.forEach(b => { b.A = 0; b.X = 0; b.Y = 0; b.S = 0xFF; b.P = 0x20; b.PC = 0x0000; b.stopped = false; b.waiting = false; });
   fpga.zpStackRam.fill(0);
   fpga.sdram.fill(0);
   fpga.kernelRom.fill(0);
@@ -865,21 +569,26 @@ function resetSystem() {
   fpga.halted = false;
 
   document.getElementById('consoleOut').textContent = '';
-  document.getElementById('trapLog').textContent = 'System Reset. Booting Kernel in Bank 0...\n';
 
-  // Assemble and load binaries into their isolated physical spaces
-  const kBin = assemble(KERNEL_ASM, 0xE000);
-  fpga.kernelRom.set(kBin, 0);
-  fpga.banks[0].PC = 0xE000;
+  if (!firmware.kernel) {
+    fpga.halted = true;
+    document.getElementById('trapLog').textContent = 'Waiting for firmware from server...\n';
+    renderUI();
+    return;
+  }
 
-  const t1Bin = assemble(TASK1_ASM, 0x0200);
-  fpga.sdram.set(t1Bin, 1 * 0xDE00);
+  // Load prebuilt kernel ROM ($E000-$FFFF) and jump via W65C02S reset vector ($FFFC)
+  fpga.kernelRom.set(firmware.kernel.bytes.subarray(0, 0x2000), 0);
+  const resetVec = fpga.kernelRom[0x1FFC] | (fpga.kernelRom[0x1FFD] << 8);
+  fpga.banks[0].PC = resetVec || 0xE000;
 
-  const t2Bin = assemble(TASK2_ASM, 0x0200);
-  fpga.sdram.set(t2Bin, 2 * 0xDE00);
-
-  const t3Bin = assemble(TASK3_ASM, 0x0200);
-  fpga.sdram.set(t3Bin, 3 * 0xDE00);
+  const lines = [`Loaded ${firmware.kernel.file} (${firmware.kernel.bytes.length} B) at $E000; reset vector $${hex16(fpga.banks[0].PC)}`];
+  for (const [tidStr, slot] of Object.entries(firmware.slots)) {
+    const tid = Number(tidStr);
+    fpga.sdram.set(slot.bytes.subarray(0, 0xDE00), tid * 0xDE00);
+    lines.push(`Loaded TID ${tid}: ${slot.file} (${slot.bytes.length} B) -> SDRAM bank ${tid} ($0200)`);
+  }
+  document.getElementById('trapLog').textContent = lines.join('\n') + '\n';
 
   renderUI();
 }
@@ -892,19 +601,28 @@ function renderUI() {
   document.getElementById('cycleBadge').textContent = `CYCLES: ${fpga.totalCycles}`;
   document.getElementById('activeTidLabel').textContent = `ACTIVE TID: ${fpga.activeTid}`;
 
-  // Register Banks 0..3
-  const bankNames = ['TID 0 (Hypervisor)', 'TID 1 (Counter Task)', 'TID 2 (Fibonacci Task)', 'TID 3 (Rogue Task)'];
+  // Register Banks: TID 0 plus all loaded task slots (minimum 1..3)
+  const visibleTids = [0];
+  const slotTids = Object.keys(firmware.slots).map(Number);
+  const maxTid = Math.max(3, ...slotTids);
+  for (let i = 1; i <= maxTid; i++) {
+    if (i <= 3 || firmware.slots[i]) visibleTids.push(i);
+  }
+
   const bankContainer = document.getElementById('bankContainer');
   bankContainer.innerHTML = '';
-  for (let i = 0; i < 4; i++) {
+  for (const i of visibleTids) {
     const b = fpga.banks[i];
+    const label = i === 0
+      ? `TID 0 (${firmware.kernel ? firmware.kernel.name : 'Hypervisor'})`
+      : `TID ${i} (${firmware.slots[i] ? firmware.slots[i].name : 'Empty'})`;
     const isAlive = i === 0 || fpga.zpStackRam[i] === 1 || !fpga.mmuEnabled;
     const isActive = fpga.activeTid === i;
     const cls = `bank-box ${isActive ? (i === 0 ? 'active-kernel' : 'active-user') : ''} ${!isAlive ? 'dead' : ''}`;
     bankContainer.innerHTML += `
       <div class="${cls}">
         <div class="bank-header">
-          <span>${bankNames[i]}</span>
+          <span>${label}</span>
           <span>${isActive ? '● RUNNING' : (!isAlive ? '✖ KILLED' : 'PAUSED')}</span>
         </div>
         <div class="regs">
@@ -932,10 +650,10 @@ function renderUI() {
   document.getElementById('mmuTable').innerHTML = mmuRows
     .map(([k, v]) => `<tr><td>${k}</td><td class="mmu-val">${v}</td></tr>`).join('');
 
-  // Isolated Zero Pages ($0000-$0007 for TID 0..3)
+  // Isolated Zero Pages ($0000-$0007 for visible TIDs)
   const zpView = document.getElementById('zpView');
   zpView.innerHTML = '';
-  for (let t = 0; t < 4; t++) {
+  for (const t of visibleTids) {
     const slice = Array.from(fpga.zpStackRam.slice(t * 512, t * 512 + 8)).map(hex8).join(' ');
     zpView.innerHTML += `
       <div class="zp-box">
@@ -947,15 +665,21 @@ function renderUI() {
 
 // Run Loop Controls
 let runTimer = null;
+function stopRunLoop() {
+  if (runTimer) {
+    clearInterval(runTimer);
+    runTimer = null;
+    document.getElementById('btnRun').textContent = 'Run';
+  }
+}
+
 document.getElementById('btnStep').onclick = () => {
   stepCPU();
   renderUI();
 };
 document.getElementById('btnRun').onclick = (e) => {
   if (runTimer) {
-    clearInterval(runTimer);
-    runTimer = null;
-    e.target.textContent = 'Run';
+    stopRunLoop();
   } else {
     e.target.textContent = 'Pause';
     runTimer = setInterval(() => {
@@ -964,16 +688,33 @@ document.getElementById('btnRun').onclick = (e) => {
     }, 60);
   }
 };
-document.getElementById('btnReset').onclick = () => {
-  if (runTimer) {
-    clearInterval(runTimer);
-    runTimer = null;
-    document.getElementById('btnRun').textContent = 'Run';
+document.getElementById('btnReset').onclick = async () => {
+  stopRunLoop();
+  try {
+    await loadPreset(firmware.presetId);
+  } catch (err) {
+    logTrap(`Reload failed: ${err.message}`);
   }
-  resetSystem();
+};
+document.getElementById('presetSelect').onchange = async (e) => {
+  stopRunLoop();
+  try {
+    await loadPreset(e.target.value);
+  } catch (err) {
+    logTrap(`Preset load failed: ${err.message}`);
+  }
 };
 
-resetSystem();
+const readyPromise = loadPreset('classic').catch((err) => {
+  fpga.halted = true;
+  document.getElementById('trapLog').textContent =
+    `Failed to load machine-code binaries from server (${err.message}).\n` +
+    `Build firmware and serve over HTTP:\n` +
+    `  make -C os-6502\n` +
+    `  python3 -m http.server 8000\n` +
+    `Then open http://localhost:8000/sim-wasm/\n`;
+  renderUI();
+});
 </script>
 </body>
 </html>

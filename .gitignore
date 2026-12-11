@@ -1,0 +1,4 @@
+sim-wasm/test/bin/
+sim-wasm/bin/
+os-6502/build/
+toolchain/

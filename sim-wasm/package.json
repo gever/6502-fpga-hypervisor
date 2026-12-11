@@ -1,0 +1,11 @@
+{
+  "name": "6502-fpga-hypervisor-sim",
+  "private": true,
+  "description": "W65C02S core and register-windowed hypervisor simulator",
+  "scripts": {
+    "build-fw": "make -C ../os-6502",
+    "fetch-tests": "sh test/fetch_dormann.sh",
+    "serve": "python3 -m http.server 8000",
+    "test": "node test/cpu.test.js && node test/sim.test.js"
+  }
+}
